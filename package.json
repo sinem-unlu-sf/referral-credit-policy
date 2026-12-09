@@ -1,0 +1,18 @@
+{
+  "name": "referral-credit-policy",
+  "version": "1.0.0",
+  "description": "Evidence-based referral credit policy (DENY / HOLD / APPROVE) with an auditable TypeScript classifier",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "tsc",
+    "classify": "npm run build && node dist/src/cli.js data/referral-credit-export-2026-08-to-10.csv",
+    "report": "npm run build && node dist/src/cli.js data/referral-credit-export-2026-08-to-10.csv --markdown examples/classification-report.md",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}
