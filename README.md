@@ -131,4 +131,4 @@ npm run build && node dist/src/cli.js data/referral-credit-export-2026-08-to-10.
 
 ## Data handling
 
-The CSV holds referral records with emails, IP addresses, device IDs, Stripe customer IDs and card fingerprints. It is committed so that every decision can be traced back to its source row. For that reason this repository is **private**. Do not make it public with the data inside. Remove or anonymise `data/` first, and update the docs that quote it.
+The CSV is **synthetic test data**. Its emails, IP addresses, device IDs, Stripe customer IDs and card fingerprints are not real people or payment records. It is committed so that every decision can be traced back to its source row. If you run this classifier on a real export, keep that export out of the repository.
