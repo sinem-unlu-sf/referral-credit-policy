@@ -8,11 +8,15 @@
     "build": "tsc",
     "classify": "npm run build && node dist/src/cli.js data/referral-credit-export-2026-08-to-10.csv",
     "report": "npm run build && node dist/src/cli.js data/referral-credit-export-2026-08-to-10.csv --markdown examples/classification-report.md",
-    "test": "npm run build && node --test dist/test/*.test.js"
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "store": "npm run build && node --env-file=.env.local dist/src/store.js data/referral-credit-export-2026-08-to-10.csv"
   },
   "license": "UNLICENSED",
   "devDependencies": {
     "@types/node": "^26.6.11",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.120.0"
   }
 }

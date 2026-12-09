@@ -82,6 +82,109 @@ Every row has `credit_status = credited`, so the policy applies after the fact h
 
 In future, run the classifier between `first_invoice_paid_at` and `credited_at`, before any credit is paid.
 
+## Credit decisions (`decide`)
+
+`src/decision.ts` turns the rules above into one stored answer per referral. Each result has these fields:
+
+| Field | Content |
+|---|---|
+| `referral_id` | From the export |
+| `decision` | `APPROVE`, `DENY` or `HOLD` (three separate outcomes) |
+| `reason_code` | The winning reason (see the priority list below) |
+| `matched_signals` | **Every** signal that matched, including weak and informational ones and those that did not decide. Each entry has its strength, verification status, the exact matching values, and `decisive: true` on the winner. |
+| `explanation` | One sentence, plus `Also matched: …` for other reason codes that lost on priority |
+| `evaluated_at` | ISO timestamp, the same for every row in one run |
+
+### Reason codes, in priority order
+
+When several signals match, the first code in this list wins.
+
+| # | `reason_code` | Decision | When |
+|---|---|---|---|
+| 1 | `CARD_FINGERPRINT_MATCH` | DENY | `referrer_card_fingerprint` = `invited_card_fingerprint` |
+| 2 | `STRIPE_CUSTOMER_MATCH` | DENY | Stripe customer IDs match **and** the invoice is confirmed in `data/verifications.json` |
+| 3 | `STRIPE_CUSTOMER_UNVERIFIED` | HOLD | Stripe customer IDs match, not yet confirmed in Stripe |
+| 4 | `BILLING_EMAIL_IS_REFERRER` | HOLD | `invited_billing_email` = `referrer_email` |
+| 5 | `DEVICE_MATCH` | HOLD | `referrer_device_id` = `invited_device_id` |
+| 6 | `NO_QUALIFYING_PAYMENT` | HOLD | `stripe_invoice_id` or `first_invoice_paid_at` is empty, so there is no new paying customer yet |
+| 7 | `NO_MATCH` | APPROVE | None of the above |
+
+Some cases need a note:
+
+- **`NO_QUALIFYING_PAYMENT`** was added to the requested list. Credit requires a paid first invoice. A referral without one is not suspicious, but it hasn't earned credit yet, so it is held. Any self-referral code outranks it. No record in this export is missing payment evidence.
+- **Informational signals** (signup IP, email alias, shared surname, company domain) are stored in `matched_signals`, but they never set a reason code.
+- **Empty values** never count as a match: both sides must be present and equal, ignoring case and surrounding spaces.
+- **A refuted Stripe match**, where Stripe shows a different customer, is ignored for the decision and noted as a data issue in `explanation`.
+
+### Example: REF-00020
+
+REF-00020 matches card, Stripe customer, billing email, device, IP, email alias and surname.
+
+- The reason is `CARD_FINGERPRINT_MATCH` (DENY), and only the card signal is `decisive`.
+- All seven matched signals are stored.
+- The explanation adds `Also matched: STRIPE_CUSTOMER_UNVERIFIED, BILLING_EMAIL_IS_REFERRER, DEVICE_MATCH`.
+
+## Supabase storage
+
+### Schema
+
+Migration: [`supabase/migrations/20261209000000_create_referral_credit_decisions.sql`](supabase/migrations/20261209000000_create_referral_credit_decisions.sql)
+
+| Column | Type | Notes |
+|---|---|---|
+| `referral_id` | `text` | **Primary key**: one decision per referral |
+| `decision` | `text` | Check: `APPROVE`, `DENY` or `HOLD` |
+| `reason_code` | `text` | Check: the 7 codes above. A second check ties each code to its decision. |
+| `matched_signals` | `jsonb` | Array of matched signals (see above) |
+| `explanation` | `text` | |
+| `evaluated_at` | `timestamptz` | When the decision was computed |
+| `created_at` / `updated_at` | `timestamptz` | `updated_at` is set by a trigger on every re-run |
+
+Access:
+
+- Row-level security is on, with no policies.
+- `anon` and `authenticated` have no grants, so the publishable key cannot read the table.
+- Only the secret key, used by `npm run store`, can read or write.
+
+The migration is idempotent, so applying it twice is harmless.
+
+### Re-running
+
+`npm run store` evaluates the export and upserts all rows in batches of 500, `on conflict (referral_id)`. Re-running updates each row in place and never adds a duplicate. It then reads every row back and fails if any referral is missing, duplicated or stored with a different decision.
+
+### Setup
+
+1. **Create `.env.local` in the repo root.** Git ignores it (`.env.*`), so it is never committed. It needs:
+   ```
+   SUPABASE_URL=https://<project-ref>.supabase.co
+   SUPABASE_SECRET_KEY=<secret key, server only>
+   ```
+2. **Apply the migration** with the Supabase CLI. It asks for your database password.
+   ```bash
+   npx supabase@latest link --project-ref <project-ref>
+   npx supabase@latest db push
+   ```
+3. **Evaluate and store:**
+   ```bash
+   npm install
+   npm run store
+   ```
+
+## Test results
+
+On 2026-12-09, against the export (40 referrals) and the Supabase project `usnhevamifmqgokjxwnf`:
+
+| | Result |
+|---|---|
+| `npm test` | **66 / 66 pass**: single signals, overlapping signals, priority order, missing values, missing payment, verification states, all three outcomes, docs audit, migration ↔ code consistency |
+| Decisions | **APPROVE 31 · DENY 3 · HOLD 6** |
+| By reason | `NO_MATCH` 31; `CARD_FINGERPRINT_MATCH` 3 (REF-00004, REF-00020, REF-00024); `STRIPE_CUSTOMER_UNVERIFIED` 2 (REF-00008, REF-00028); `BILLING_EMAIL_IS_REFERRER` 2 (REF-00012, REF-00032); `DEVICE_MATCH` 2 (REF-00016, REF-00036) |
+| Stored | 40 rows, 40 distinct `referral_id`s. Every referral has exactly one decision, matching the computed one. |
+| Re-run | Second `npm run store`: still 40 rows, `updated_at` advanced on all of them |
+| Publishable key | `permission denied for table referral_credit_decisions` |
+
+**Scope:** these counts cover the 40 referrals in this export only. They are not a sample of the full 1,600 referrals and should not be scaled up. Run `npm run store` with the full export to decide the rest.
+
 ## Evidence strength
 
 | Tier | Signals | Why |
@@ -103,10 +206,13 @@ src/
   csv.ts          CSV loader (checks column counts)
   signals/        One file per signal; index.ts is the registry
   classify.ts     Strength + verification → decision; the only place decisions are made
+  decision.ts     decide()/decideAll(): reason codes, priority, stored result shape
+  store.ts        Evaluate an export and upsert into Supabase, then verify
   verifications.ts  Loads and validates data/verifications.json
   report.ts       Markdown report
   cli.ts          Command-line entry point
-test/       Dataset expectations, single-signal checks, docs audit
+supabase/   Supabase CLI config and the decisions table migration
+test/       Dataset expectations, single-signal checks, decisions, docs audit
 ```
 
 ## Usage
@@ -116,6 +222,7 @@ npm install
 npm test          # build + run all tests (decisions, signals, docs audit)
 npm run classify  # print a decision and reason for every referral
 npm run report    # regenerate examples/classification-report.md
+npm run store     # decide every referral and upsert into Supabase (needs .env.local)
 
 # use a different verifications file
 npm run build && node dist/src/cli.js data/referral-credit-export-2026-08-to-10.csv --verifications path/to/verifications.json
