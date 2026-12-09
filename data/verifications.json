@@ -1,0 +1,4 @@
+{
+  "description": "Facts confirmed outside the export. invoiceCustomers maps a Stripe invoice ID to the Stripe customer it was charged to, as looked up in Stripe. Add an entry only after checking Stripe; leave it out otherwise.",
+  "invoiceCustomers": {}
+}

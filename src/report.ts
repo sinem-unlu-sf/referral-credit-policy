@@ -12,19 +12,24 @@ export function toMarkdown(records: readonly ReferralRecord[], results: readonly
     "",
     "`confirmed_self_invite` is shown only for comparison. The classifier never reads it.",
     "",
-    "| Referral | Decision | Signals (strength) | Matching values | confirmed_self_invite |",
-    "|---|---|---|---|---|",
+    "Decisions use the confirmed facts in `data/verifications.json`. A strong signal marked *pending* holds the referral until its check is done.",
+    "",
+    "| Referral | Decision | Signals (strength) | Matching values | Pending checks | confirmed_self_invite |",
+    "|---|---|---|---|---|---|",
   ];
   for (const c of results) {
     const r = byId.get(c.referralId)!;
-    const signals = c.hits.map((h) => `${h.title} (${h.strength})`).join("<br>") || "—";
+    const signals = c.hits
+      .map((h) => `${h.title} (${h.strength}${h.verification === "confirmed" ? "" : `, ${h.verification}`})`)
+      .join("<br>") || "—";
+    const pending = [...c.pendingChecks, ...c.dataIssues].join("<br>") || "—";
     const values = c.hits
       .flatMap((h) => h.evidence.map((e) =>
         e.referrerValue === e.invitedValue
           ? `\`${e.invitedField}\` = \`${e.invitedValue}\``
           : `\`${e.referrerValue}\` → \`${e.invitedValue}\``))
       .join("<br>") || "—";
-    lines.push(`| ${c.referralId} | **${c.decision}** | ${signals} | ${values} | ${r.confirmed_self_invite} |`);
+    lines.push(`| ${c.referralId} | **${c.decision}** | ${signals} | ${values} | ${pending} | ${r.confirmed_self_invite} |`);
   }
   return lines.join("\n") + "\n";
 }

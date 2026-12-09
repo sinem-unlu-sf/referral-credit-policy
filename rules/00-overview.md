@@ -4,16 +4,24 @@ Each rule checks one relationship between the referrer and the invited account. 
 
 | Strength | Meaning | Effect on its own |
 |---|---|---|
-| **Strong** | The same payer is on both sides. The referral did not bring in a new paying customer. | **DENY** (automatic) |
+| **Strong** | The same payer is on both sides. The referral did not bring in a new paying customer. | **DENY** (automatic). If the signal has a verification step, **HOLD** until that check passes. |
 | **Supporting** | Real overlap that often has an innocent explanation | **HOLD** (manual review) |
 | **Weak** | A pattern worth showing a reviewer | None. Shown in the report only. |
 | **Informational** | Explicitly *not* evidence of self-referral | None. Shown in the report only. |
 
 Decision order (`src/classify.ts`):
 
-1. Any strong signal → **DENY**
-2. Otherwise, any supporting signal → **HOLD**
+1. Any strong signal that is confirmed → **DENY**
+2. Otherwise, any strong signal still pending verification, or any supporting signal → **HOLD**
 3. Otherwise → **APPROVE**
+
+Some signals come from a join in the export rather than from the payment itself. These carry a **verification** step (`Signal.verification`). The outcome of a check is read from `data/verifications.json`:
+
+- **Confirmed:** the signal counts in full.
+- **Pending:** the signal can hold a referral but not deny it. The report lists the check to do.
+- **Refuted:** the outside source contradicts the export. The signal is ignored and reported as a data issue.
+
+Today only rule 02 has a verification step.
 
 Weak and informational signals never change a decision, whether alone or combined. Combining them would make names and shared networks into evidence through the back door.
 
@@ -22,7 +30,7 @@ The `confirmed_self_invite` column is **never** an input. It is used only in tes
 | # | Rule | Fields compared | Strength | Decision alone |
 |---|---|---|---|---|
 | 01 | [Same card fingerprint](01-card-fingerprint-match.md) | `referrer_card_fingerprint` = `invited_card_fingerprint` | Strong | DENY |
-| 02 | [Same Stripe customer ID](02-stripe-customer-match.md) | `referrer_stripe_customer_id` = `invited_stripe_customer_id` | Strong | DENY |
+| 02 | [Same Stripe customer ID](02-stripe-customer-match.md) | `referrer_stripe_customer_id` = `invited_stripe_customer_id` | Strong, verified | DENY once verified, HOLD until then |
 | 03 | [Billing email is the referrer's](03-billing-email-is-referrer.md) | `referrer_email` = `invited_billing_email` | Supporting | HOLD |
 | 04 | [Same device ID](04-device-match.md) | `referrer_device_id` = `invited_device_id` | Supporting | HOLD |
 | 05 | [Same signup IP](05-signup-ip-match.md) | `referrer_signup_ip` = `invited_signup_ip` | Weak | — |

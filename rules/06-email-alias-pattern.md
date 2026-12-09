@@ -18,8 +18,8 @@
 | REF-00012 | liam.patel@gmail.com | liam.patel.alt150012@gmail.com | Billing email (HOLD) |
 | REF-00032 | liam.patel@gmail.com | liam.patel.office150032@outlook.com | Billing email (HOLD) |
 | REF-00024 | noah.turner@marinestudio.co | noah.turner.alt150024@marinestudio.co | Card fingerprint (DENY) |
-| REF-00028 | leo.anderson@brightforge.io | leo.anderson.new150028@gmail.com | Stripe customer (DENY) |
-| REF-00020 | finn.cooper@outlook.com | finn.cooper.work150020@outlook.com | Card + Stripe customer (DENY) |
+| REF-00028 | leo.anderson@brightforge.io | leo.anderson.new150028@gmail.com | Stripe customer (HOLD until verified) |
+| REF-00020 | finn.cooper@outlook.com | finn.cooper.work150020@outlook.com | Card (DENY) |
 
 ## Possible false positives
 

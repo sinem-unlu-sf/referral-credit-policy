@@ -1,4 +1,4 @@
-# REF-00008 and REF-00028: invited workspace billed to the referrer's Stripe customer → DENY
+# REF-00008 and REF-00028: invited workspace billed to the referrer's Stripe customer → HOLD until verified, then DENY
 
 Referrer `U-110008` (leo.anderson@brightforge.io) has four referrals. Two were billed to the referrer's own Stripe customer, using a **different card** each time.
 
@@ -13,7 +13,7 @@ Referrer `U-110008` (leo.anderson@brightforge.io) has four referrals. Two were b
 | First payment | — | $24.00 Business, 1 seat, 2026-09-28 | $12.00 Plus, 1 seat, 2026-10-18 | $24.00 Plus, 2 seats, 2026-10-08 |
 | Credit paid | — | $20.00 on 2026-10-25 | $10.00 on 2026-10-31 | $10.00 on 2026-10-28 |
 | confirmed_self_invite | — | true | true | false |
-| **Decision** | | **DENY** | **DENY** | **APPROVE** |
+| **Decision** | | **HOLD** (pending check) | **HOLD** (pending check) | **APPROVE** |
 
 ## Why this is DENY even though the cards differ
 
@@ -23,6 +23,11 @@ A Stripe customer is one billing account, and it can hold several cards. Both in
 - **Weak:** in REF-00028, `leo.anderson.new…` extends the referrer's email name.
 - **Not evidence:** in REF-00008 the surname "anderson" is shared.
 
-**Before denying:** confirm in Stripe that each invoice ID above belongs to `cus_RfQ8mZ110008Lp`. This rules out an error in how the export joined the tables (see rule 02).
+**Why HOLD for now:** the customer ID comes from a join in the export. The classifier holds both referrals until each invoice is confirmed in Stripe to belong to `cus_RfQ8mZ110008Lp`. The report lists the pending checks:
+
+- `in_1QxR7bT150008110008Kd8sV → cus_RfQ8mZ110008Lp`
+- `in_1QxR7bT150028110008Kd8sV → cus_RfQ8mZ110008Lp`
+
+Recording a confirmed lookup in `data/verifications.json` turns that referral into **DENY**. If Stripe shows a different customer, the signal is reported as a data error and ignored (see rule 02).
 
 Also from this referrer: REF-00038 (arthur.young150038@gmail.com) is approved.

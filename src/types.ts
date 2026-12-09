@@ -49,6 +49,32 @@ export interface Evidence {
   invitedValue: string;
 }
 
+/**
+ * Facts confirmed outside the export (e.g. looked up in Stripe), used to verify
+ * signals that come from a join rather than from the payment itself.
+ */
+export interface VerificationContext {
+  /** Stripe invoice ID -> the Stripe customer it was actually charged to. */
+  invoiceCustomers: Readonly<Record<string, string>>;
+}
+
+export const EMPTY_VERIFICATION: VerificationContext = { invoiceCustomers: {} };
+
+/**
+ * - confirmed: the outside source agrees with the export; the signal counts in full.
+ * - pending:   not checked yet; the signal cannot decide more than HOLD.
+ * - refuted:   the outside source contradicts the export; the signal is a data error and is ignored.
+ */
+export type VerificationStatus = "confirmed" | "pending" | "refuted";
+
+export interface Verification {
+  /** What has to be checked, in words a reviewer can act on. */
+  check: string;
+  /** The value the reviewer looks up, e.g. the invoice ID. */
+  subject(record: ReferralRecord): string;
+  status(record: ReferralRecord, ctx: VerificationContext): VerificationStatus;
+}
+
 export interface Signal {
   id: string;
   title: string;
@@ -56,6 +82,8 @@ export interface Signal {
   /** Rule document in rules/ that explains this signal. */
   ruleDoc: string;
   detect(record: ReferralRecord): Evidence[];
+  /** Set when the export alone is not trustworthy enough for this signal to decide. */
+  verification?: Verification;
 }
 
 export interface SignalHit {
@@ -63,6 +91,10 @@ export interface SignalHit {
   title: string;
   strength: Strength;
   evidence: Evidence[];
+  /** "confirmed" for signals without a verification step. */
+  verification: VerificationStatus;
+  /** The check still to be done (pending) or that failed (refuted). */
+  check?: string;
 }
 
 export interface Classification {
@@ -71,4 +103,8 @@ export interface Classification {
   /** Human-readable reason, naming the signals that drove the decision. */
   reason: string;
   hits: SignalHit[];
+  /** Checks that must pass before a HOLD here can become a DENY. */
+  pendingChecks: string[];
+  /** Signals the outside source contradicted: data errors to fix in the export. */
+  dataIssues: string[];
 }

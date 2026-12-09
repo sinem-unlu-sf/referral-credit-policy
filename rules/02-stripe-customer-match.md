@@ -1,10 +1,10 @@
-# Rule 02: Same Stripe customer ID → DENY
+# Rule 02: Same Stripe customer ID → DENY once verified
 
 | | |
 |---|---|
 | **Matching attributes** | `referrer_stripe_customer_id` = `invited_stripe_customer_id` |
 | **Strength** | Strong |
-| **Decision** | **DENY** (automatic), after one data check (below) |
+| **Decision** | **HOLD** until the invoice is verified in Stripe, then **DENY** (see below) |
 | **Implementation** | `src/signals/stripeCustomer.ts` |
 
 ## What the evidence shows
@@ -26,13 +26,25 @@ A Stripe customer is the **billing account**, and it can hold several cards. If 
 - **No innocent cases in the data:** the referrer in REF-00008 and REF-00028 also has two clean referrals, REF-00018 (mason.lee150018@brightforge.io) and REF-00038 (arthur.young150038@gmail.com). Both have their own Stripe customer and card, and both are approved. So the rule does not flag this referrer in general, only the referrals their own account paid for.
 - **Not the surname:** REF-00008 shares the surname "anderson". That plays no part in the denial (rule 07).
 
-## Required data check before denying
+## Verification before denying (enforced in code)
 
-This signal comes from a join in the export, not straight from the payment. Before denying, confirm in Stripe that `stripe_invoice_id` (REF-00008: `in_1QxR7bT150008110008Kd8sV`) was charged to that customer. A bad join would otherwise deny an innocent user. If the invoice belongs to a different customer, treat the row as a data error and re-run it.
+This signal comes from a join in the export, not straight from the payment. A bad join would deny an innocent user. The classifier therefore does not deny on this signal until the invoice has been checked in Stripe.
+
+| Verification state | Source | Decision on this signal |
+|---|---|---|
+| **Pending:** invoice not in `data/verifications.json` | default | **HOLD**, listing the check, e.g. `in_1QxR7bT150008110008Kd8sV → cus_RfQ8mZ110008Lp` |
+| **Confirmed:** invoice was charged to the referrer's customer | entry in `data/verifications.json` | **DENY** |
+| **Refuted:** invoice was charged to a different customer | entry in `data/verifications.json` | Signal ignored and reported as a data issue. Other rules still apply. |
+
+To record a check, look up the invoice in Stripe and add it to `data/verifications.json` under `invoiceCustomers` (invoice ID → customer ID). Then run `npm run report`. Only add entries that were actually looked up.
+
+**Current state:** no invoices have been verified yet. REF-00008 and REF-00028 are therefore **HOLD**, each with one pending check.
+
+REF-00020 is denied anyway: its shared card (rule 01) needs no verification, so its own Stripe check does not affect the outcome.
 
 ## Possible false positives
 
 - **An admin paying for a teammate's separate workspace:** still not a new paying customer, so DENY stands. Appeal is open.
-- **Export or join error:** handled by the data check above.
+- **Export or join error:** handled by the verification step above.
 
 Details: [examples/REF-00008-and-REF-00028-stripe-customer.md](../examples/REF-00008-and-REF-00028-stripe-customer.md)

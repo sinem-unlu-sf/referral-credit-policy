@@ -13,6 +13,6 @@
 | Credit paid | — | $20.00 on 2026-10-30 | |
 | confirmed_self_invite | — | true | |
 
-**Decision: DENY**, on two independent strong signals. This record is the reference for what a clear self-referral looks like. Every other flagged record overlaps on a subset of these fields.
+**Decision: DENY**, on the shared card, which needs no verification. The shared Stripe customer is also strong, but it is still pending verification, so it does not decide here. This record is the reference for what a clear self-referral looks like. Every other flagged record overlaps on a subset of these fields.
 
 It is also the **only** record with a matching signup IP, so the export gives no basis for treating IP as more than weak.

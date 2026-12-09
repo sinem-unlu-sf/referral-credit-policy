@@ -1,14 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { classify, classifyAll } from "../src/classify.js";
+import { loadVerifications } from "../src/verifications.js";
 import { byId, records } from "./fixtures.js";
 
 const EXPECTED: Record<string, "DENY" | "HOLD"> = {
   "REF-00004": "DENY", // card fingerprint
-  "REF-00008": "DENY", // Stripe customer
-  "REF-00020": "DENY", // card + Stripe customer (+ device, IP, billing email)
+  "REF-00008": "HOLD", // Stripe customer, pending invoice verification
+  "REF-00020": "DENY", // card (+ Stripe customer, device, IP, billing email)
   "REF-00024": "DENY", // card fingerprint
-  "REF-00028": "DENY", // Stripe customer
+  "REF-00028": "HOLD", // Stripe customer, pending invoice verification
   "REF-00012": "HOLD", // billing email
   "REF-00032": "HOLD", // billing email
   "REF-00016": "HOLD", // device only
@@ -61,4 +62,8 @@ test("REF-00004 and REF-00008 become APPROVE once the payment overlap is removed
   assert.equal(classify({ ...r4, invited_card_fingerprint: "Pm42ZsNe150004Cr" }).decision, "APPROVE");
   const r8 = byId("REF-00008");
   assert.equal(classify({ ...r8, invited_stripe_customer_id: "cus_Hb3Wn8150008Tq" }).decision, "APPROVE");
+});
+
+test("the committed verifications file is valid and confirms nothing yet", () => {
+  assert.deepEqual(loadVerifications().invoiceCustomers, {});
 });

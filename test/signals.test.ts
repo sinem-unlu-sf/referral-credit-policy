@@ -24,8 +24,11 @@ test("card fingerprint match alone → DENY", () => {
   assert.equal(classify({ ...base, invited_card_fingerprint: base.referrer_card_fingerprint }).decision, "DENY");
 });
 
-test("Stripe customer match alone → DENY", () => {
-  assert.equal(classify({ ...base, invited_stripe_customer_id: base.referrer_stripe_customer_id }).decision, "DENY");
+test("Stripe customer match alone, unverified → HOLD with a pending check", () => {
+  const c = classify({ ...base, invited_stripe_customer_id: base.referrer_stripe_customer_id });
+  assert.equal(c.decision, "HOLD");
+  assert.equal(c.pendingChecks.length, 1);
+  assert.ok(c.pendingChecks[0]!.includes(base.stripe_invoice_id));
 });
 
 test("billing email equal to referrer email alone → HOLD", () => {
