@@ -185,6 +185,69 @@ On 2026-12-09, against the export (40 referrals) and the Supabase project `usnhe
 
 **Scope:** these counts cover the 40 referrals in this export only. They are not a sample of the full 1,600 referrals and should not be scaled up. Run `npm run store` with the full export to decide the rest.
 
+## Invite link: how new referrals get saved
+
+The webhook can only pay for referrals stored in `referrals`. The invite link saves them, and it fills in the subscription metadata the webhook reads, so the two always agree.
+
+```
+Referrer ──create──▶ create_referral_invite()  → code  → link: <INVITE_BASE_URL>?ref=<code>
+                       (stores the referrer's user, workspace, Stripe customer, card, IP, device)
+
+Invited user opens the link, signs up, creates a workspace
+          ──accept──▶ accept_referral_invite(code, {user, email, workspace, plan, ip, device})
+                       → new row in referrals (REF-xxxxxxxxxx, invite_code)
+                       → subscription_metadata { referral_id, referrer_user_id, invited_workspace_id, plan }
+
+Your backend creates the Stripe subscription with that metadata
+          ──Stripe copies it to every invoice (subscription_details.metadata)──▶ stripe-webhook
+```
+
+### Using it from your backend
+
+Both calls need the **secret key**. The publishable key is refused.
+
+```ts
+import { createClient } from "@supabase/supabase-js";
+import { createInvite, acceptInvite } from "referral-credit-policy"; // src/invite.ts
+
+const db = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY);
+const rpc = async (fn, args) => { const { data, error } = await db.rpc(fn, args); if (error) throw error; return data; };
+
+// 1. Referrer asks for a link. Pass their Stripe customer, card fingerprint, IP and device, so the self-referral rules can compare against them.
+const { url } = await createInvite(rpc, { referrer_user_id, referrer_email, referrer_workspace_id,
+  referrer_stripe_customer_id, referrer_card_fingerprint, referrer_signup_ip, referrer_device_id }, INVITE_BASE_URL);
+
+// 2. Invited user signed up through the link and created a workspace.
+const { subscription_metadata } = await acceptInvite(rpc, linkOrCode, {
+  invited_user_id, invited_email, invited_workspace_id, plan, invited_signup_ip, invited_device_id });
+
+// 3. Create the subscription with exactly that metadata.
+await stripe.checkout.sessions.create({ mode: "subscription", line_items, success_url,
+  subscription_data: { metadata: subscription_metadata } });
+```
+
+From the terminal (`.env.local`; set `INVITE_BASE_URL` to your signup page to get links instead of bare codes):
+
+```bash
+npm run invite -- create U-110001 --from-referral REF-00001     # copies the referrer's details from that referral
+npm run invite -- accept "<link-or-code>" --user <user-id> --email <email> --workspace <workspace-id> --plan plus
+```
+
+### Rules the database enforces
+
+| Rule | How |
+|---|---|
+| Codes can't be guessed | 96 random bits (`gen_random_bytes(12)`), 24 hex characters |
+| One referral per invited workspace | Unique index on `referrals.invited_workspace_id`. A second invite claiming the same workspace is refused. |
+| Safe to retry | Accepting the same code for the same workspace returns the existing referral (`created: false`) |
+| No self-invite by the same account | Refused if the invited user is the referrer, or the invited workspace is the referrer's own |
+| Expired or revoked links | Refused (`expires_at`, `revoked_at` on `referral_invites`) |
+| Server only | `referral_invites` has row-level security on and no grants. The two functions are executable only by the service role. |
+
+Subtler self-referral, such as a shared card, Stripe customer, device or billing email, is still decided by `decide()` when the first invoice is paid, not at signup.
+
+The plan in the metadata must match the plan the workspace actually subscribes to. If someone changes plan before the first invoice, the webhook sees `metadata_mismatch` and pays nothing. That's a safe default, but the referral needs a manual look.
+
 ## Stripe webhook: first-invoice referral credits
 
 **URL:** `https://usnhevamifmqgokjxwnf.supabase.co/functions/v1/stripe-webhook`. This is a Supabase Edge Function, currently in sandbox mode.
@@ -268,6 +331,7 @@ Concurrent deliveries for the same referral therefore run one after another, and
 | `20261209000000_create_referral_credit_decisions.sql` | `referral_credit_decisions` |
 | `20261215000000_create_referrals_and_webhook_events.sql` | `referrals` (the export's 28 columns), `stripe_webhook_events` |
 | `20261216000000_first_invoice_credits.sql` | Three things: `referral_first_payments` (money in **cents**, `timestamptz` in UTC, card **fingerprint only**); `referral_credits` (four unique keys); and the SQL functions `claim_stripe_event`, `finish_stripe_event` and `record_first_invoice`, which only the service role can call. It also adds new event statuses and the `UNKNOWN_PLAN` reason. |
+| `20261217000000_referral_invites.sql` | `referral_invites`; `referrals.invite_code`; a unique index on `referrals.invited_workspace_id`; `create_referral_invite` and `accept_referral_invite` |
 
 All tables have row-level security on, and `anon` and `authenticated` get no access. No full card numbers, last4 or CVCs are stored.
 
@@ -315,7 +379,7 @@ stripe trigger invoice.paid --override subscription:metadata.referral_id=<a stor
 
 ### Test results (2026-12-16)
 
-**`npm test`: 111 / 111 pass.** The webhook tests cover every scenario from the brief:
+**`npm test`: 118 / 118 pass** (111 webhook-era tests plus 7 invite tests). The webhook tests cover every scenario from the brief:
 
 | # | Scenario | Result |
 |---|---|---|
@@ -343,13 +407,17 @@ Further tests check DENY, HOLD and `UNKNOWN_PLAN` (nothing paid), that already-c
 | Signed sample event for a referral that isn't stored | `referral_not_found`, then `duplicate` |
 | 5 simultaneous `record_first_invoice` calls for one temporary referral | **exactly 1 credited** (1000 usd), 4 `already_credited` |
 | Publishable key calling the award function or reading credits | 401 |
+| Invite created, then accepted | 24-hex code; new referral saved with the referrer's side and `invite_code`; metadata = the 4 webhook fields |
+| Accept again, self-invite, second invite for same workspace, expired invite, publishable key | same referral returned; refused; refused; refused; 401 |
+| Signed `invoice.paid` carrying the invite's metadata | Webhook finds the referral and passes the metadata checks. It stops at the Stripe charge lookup because the sample's charge isn't in the sandbox: recorded as `error`, nothing paid. |
 | Cleanup | temporary rows deleted |
 
 The live check makes no Stripe calls and no payments.
 
 ### Remaining limitations
 
-- **Referral data:** only the 40 referrals from the export are loaded, and all of them are already `credited`. The full referral table has to be loaded before live events can pay anything.
+- **Referral data:** new referrals are saved through the invite link. The 40 imported from the export are all already `credited`. Any older referrals that never went through an invite link have to be imported with `npm run store` before their first invoices can pay.
+- **Signup integration:** your signup flow has to call `acceptInvite` and pass `subscription_metadata` to Stripe. This repo can't reach your app, so that wiring is yours.
 - **Full path not tested live:** the end-to-end path with a real test-mode charge has not been run, because no Stripe CLI was available here. Run the CLI steps above to cover it.
 - **Refunds after the credit:** a refund or dispute *after* the credit was paid does not reverse it. A `charge.refunded` / `charge.dispute.created` handler would be needed for clawbacks.
 - **HOLD reviews:** there is no tool yet to resolve held referrals and then pay them.
@@ -382,6 +450,8 @@ src/
   credit.ts       REFERRAL_CREDIT: the credit amount per plan, in cents
   stripeSignature.ts  Stripe signature check (Web Crypto)
   edge.ts         Entry bundled into supabase/functions/_shared/policy.js
+  invite.ts       Invite links: createInvite / acceptInvite, subscription metadata
+  inviteCli.ts    npm run invite -- create | accept
 scripts/    live-check.mjs: live endpoint and concurrency checks (npm run test:live)
   verifications.ts  Loads and validates data/verifications.json
   report.ts       Markdown report
