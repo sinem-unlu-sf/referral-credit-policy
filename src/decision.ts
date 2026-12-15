@@ -20,6 +20,9 @@ import {
  * with no paid first invoice (no `stripe_invoice_id` or `first_invoice_paid_at`):
  * there is no new paying customer yet, so credit is not earned, but nothing
  * suspicious was found either. Self-referral codes outrank it.
+ *
+ * UNKNOWN_PLAN is never produced by decide(). The webhook sets it when a referral would be
+ * approved but its plan has no amount in REFERRAL_CREDIT (src/credit.ts): held, not paid.
  */
 export const REASON_CODES = [
   "CARD_FINGERPRINT_MATCH",
@@ -28,6 +31,7 @@ export const REASON_CODES = [
   "BILLING_EMAIL_IS_REFERRER",
   "DEVICE_MATCH",
   "NO_QUALIFYING_PAYMENT",
+  "UNKNOWN_PLAN",
   "NO_MATCH",
 ] as const;
 export type ReasonCode = (typeof REASON_CODES)[number];
@@ -39,10 +43,11 @@ export const DECISION_FOR_REASON: Record<ReasonCode, Decision> = {
   BILLING_EMAIL_IS_REFERRER: "HOLD",
   DEVICE_MATCH: "HOLD",
   NO_QUALIFYING_PAYMENT: "HOLD",
+  UNKNOWN_PLAN: "HOLD",
   NO_MATCH: "APPROVE",
 };
 
-const EXPLANATION: Record<ReasonCode, string> = {
+export const EXPLANATION: Record<ReasonCode, string> = {
   CARD_FINGERPRINT_MATCH: "The invited workspace's first invoice was paid with the referrer's own card.",
   STRIPE_CUSTOMER_MATCH: "The invited workspace was billed to the referrer's own Stripe customer, confirmed in Stripe.",
   STRIPE_CUSTOMER_UNVERIFIED:
@@ -50,6 +55,7 @@ const EXPLANATION: Record<ReasonCode, string> = {
   BILLING_EMAIL_IS_REFERRER: "Invoices for the invited workspace go to the referrer's email. Held for manual review.",
   DEVICE_MATCH: "Both accounts signed up from the same device. Held for manual review.",
   NO_QUALIFYING_PAYMENT: "No paid first invoice yet, so the invited user is not a new paying customer. Held until payment.",
+  UNKNOWN_PLAN: "Would be approved, but the plan has no credit amount configured. Held until one is set.",
   NO_MATCH: "New paying customer with no self-referral signal.",
 };
 

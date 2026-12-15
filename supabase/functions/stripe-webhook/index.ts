@@ -1,71 +1,59 @@
-// Supabase Edge Function: Stripe `invoice.paid` → referral credit decision.
+// Supabase Edge Function: Stripe `invoice.paid` (first invoice) → referral credit.
 //
 // URL: https://<project-ref>.supabase.co/functions/v1/stripe-webhook
 // Deployed with --no-verify-jwt: Stripe cannot send a Supabase JWT, so the Stripe
-// signature check below is what authenticates every request.
+// signature check is what authenticates every request.
 //
-// Secrets (supabase secrets set): STRIPE_SECRET_KEY (sk_test_/rk_test_, read Charges +
-// PaymentIntents), STRIPE_WEBHOOK_SECRET (whsec_). SUPABASE_URL and
-// SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
+// Secrets (supabase secrets set):
+//   STRIPE_SECRET_KEY      sk_test_/rk_test_ (read: Invoices, Charges, PaymentIntents)
+//   STRIPE_WEBHOOK_SECRET  whsec_ from the Stripe endpoint
+//   STRIPE_LIVEMODE        "true" only in production; anything else accepts test events only
+// SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 //
-// All decision logic lives in ../_shared/policy.js, bundled from src/webhook.ts.
+// All decision and credit logic is in ../_shared/policy.js, bundled from src/edge.ts.
+// Writes go through SQL functions (migration 20261216000000) so each award is one transaction.
 
 import Stripe from "npm:stripe@17";
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { handleStripeEvent } from "../_shared/policy.js";
+import {
+  EventBusyError,
+  handleStripeEvent,
+  PaymentDetailsMissingError,
+  verifyStripeSignature,
+} from "../_shared/policy.js";
 
-const STRIPE_SECRET_KEY = Deno.env.get("STRIPE_SECRET_KEY") ?? "";
-const STRIPE_WEBHOOK_SECRET = Deno.env.get("STRIPE_WEBHOOK_SECRET") ?? "";
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
-const SUPABASE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const env = (k: string) => Deno.env.get(k) ?? "";
+const STRIPE_SECRET_KEY = env("STRIPE_SECRET_KEY");
+const STRIPE_WEBHOOK_SECRET = env("STRIPE_WEBHOOK_SECRET");
+const EXPECT_LIVEMODE = env("STRIPE_LIVEMODE") === "true";
+const SUPABASE_URL = env("SUPABASE_URL");
+const SUPABASE_KEY = env("SUPABASE_SERVICE_ROLE_KEY");
 
+// Pinned so invoices fetched here always carry `charge` / `payment_intent`.
 const stripe = new Stripe(STRIPE_SECRET_KEY, { apiVersion: "2024-06-20", httpClient: Stripe.createFetchHttpClient() });
-const crypto = Stripe.createSubtleCryptoProvider();
 const db = createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
-
-const FINAL = new Set(["processed", "ignored", "referral_not_found", "metadata_mismatch"]);
 
 function json(status: number, body: unknown) {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
-async function must<T>(p: PromiseLike<{ data: T; error: { message: string } | null }>, what: string): Promise<T> {
-  const { data, error } = await p;
-  if (error) throw new Error(`${what}: ${error.message}`);
-  return data;
+async function rpc<T>(fn: string, args: Record<string, unknown>): Promise<T> {
+  const { data, error } = await db.rpc(fn, args);
+  if (error) throw new Error(`${fn}: ${error.message}`);
+  return data as T;
 }
 
 const deps = {
-  async claimEvent(e: { id: string; type: string; livemode: boolean; invoiceId?: string; referralId?: string }) {
-    const inserted = await must(
-      db.from("stripe_webhook_events")
-        .upsert(
-          { event_id: e.id, type: e.type, livemode: e.livemode, invoice_id: e.invoiceId ?? null, referral_id: e.referralId ?? null, status: "received" },
-          { onConflict: "event_id", ignoreDuplicates: true },
-        )
-        .select("event_id"),
-      "claim event",
-    );
-    if (inserted && inserted.length) return "new" as const;
-    const row = await must(db.from("stripe_webhook_events").select("status").eq("event_id", e.id).single(), "read event");
-    if (FINAL.has(row.status)) return "done" as const;
-    // A previous attempt failed or never finished: process it again.
-    await must(db.from("stripe_webhook_events").update({ status: "received", detail: null }).eq("event_id", e.id), "reclaim event");
-    return "new" as const;
-  },
+  expectLivemode: EXPECT_LIVEMODE,
 
-  async finishEvent(id: string, o: { status: string; decision?: { decision: string; reason_code: string }; detail?: string }) {
-    await must(
-      db.from("stripe_webhook_events").update({
-        status: o.status,
-        decision: o.decision?.decision ?? null,
-        reason_code: o.decision?.reason_code ?? null,
-        detail: o.detail ?? null,
-        processed_at: new Date().toISOString(),
-      }).eq("event_id", id),
-      "finish event",
-    );
-  },
+  claimEvent: (e: { id: string; type: string; livemode: boolean; invoiceId?: string; referralId?: string }) =>
+    rpc<"new" | "done" | "busy">("claim_stripe_event", {
+      p_event_id: e.id, p_type: e.type, p_livemode: e.livemode,
+      p_invoice_id: e.invoiceId ?? null, p_referral_id: e.referralId ?? null,
+    }),
+
+  finishEvent: (id: string, status: string, detail: string) =>
+    rpc<void>("finish_stripe_event", { p_event_id: id, p_status: status, p_detail: detail }),
 
   async getReferral(referralId: string) {
     const { data, error } = await db.from("referrals").select("*").eq("referral_id", referralId).maybeSingle();
@@ -75,22 +63,23 @@ const deps = {
     return record;
   },
 
-  async getCharge(inv: { charge?: string | null; payment_intent?: string | null }) {
-    if (inv.charge) return await stripe.charges.retrieve(inv.charge);
-    if (inv.payment_intent) {
-      const pi = await stripe.paymentIntents.retrieve(inv.payment_intent, { expand: ["latest_charge"] });
+  async getCharge(inv: { id: string; charge?: string | null; payment_intent?: string | null }) {
+    let { charge, payment_intent } = inv;
+    if (!charge && !payment_intent) {
+      // Newer API versions omit these from the event; the pinned version returns them.
+      const full = await stripe.invoices.retrieve(inv.id);
+      charge = typeof full.charge === "string" ? full.charge : full.charge?.id ?? null;
+      payment_intent = typeof full.payment_intent === "string" ? full.payment_intent : full.payment_intent?.id ?? null;
+    }
+    if (charge) return await stripe.charges.retrieve(charge);
+    if (payment_intent) {
+      const pi = await stripe.paymentIntents.retrieve(payment_intent, { expand: ["latest_charge"] });
       return typeof pi.latest_charge === "object" ? pi.latest_charge : null;
     }
     return null;
   },
 
-  async saveReferral(r: Record<string, string>) {
-    await must(db.from("referrals").upsert({ ...r, updated_at: new Date().toISOString() }, { onConflict: "referral_id" }), "save referral");
-  },
-
-  async saveDecision(d: Record<string, unknown>) {
-    await must(db.from("referral_credit_decisions").upsert(d, { onConflict: "referral_id" }), "save decision");
-  },
+  recordFirstInvoice: (c: unknown) => rpc<{ outcome: string; credit_awarded: boolean }>("record_first_invoice", { p: c }),
 };
 
 Deno.serve(async (req) => {
@@ -99,35 +88,40 @@ Deno.serve(async (req) => {
     return json(500, { error: "function is not configured" });
   }
 
-  const signature = req.headers.get("Stripe-Signature");
-  if (!signature) return json(400, { error: "missing Stripe-Signature header" });
-
   const body = await req.text();
-  let event: Stripe.Event;
   try {
-    event = await stripe.webhooks.constructEventAsync(body, signature, STRIPE_WEBHOOK_SECRET, undefined, crypto);
+    await verifyStripeSignature(body, req.headers.get("Stripe-Signature"), STRIPE_WEBHOOK_SECRET);
+  } catch (err) {
+    return json(400, { error: err instanceof Error ? err.message : "invalid signature" });
+  }
+
+  let event: { id: string };
+  try {
+    event = JSON.parse(body);
   } catch {
-    return json(400, { error: "invalid signature" });
+    return json(400, { error: "body is not JSON" });
   }
 
   try {
-    const result = await handleStripeEvent(event as never, deps as never);
+    const r = await handleStripeEvent(event as never, deps as never);
     return json(200, {
       received: true,
-      status: result.status,
-      event_id: result.eventId,
-      referral_id: result.referralId ?? null,
-      decision: result.decision?.decision ?? null,
-      reason_code: result.decision?.reason_code ?? null,
-      detail: result.detail ?? null,
+      status: r.status,
+      event_id: r.eventId,
+      referral_id: r.referralId ?? null,
+      decision: r.decision?.decision ?? null,
+      reason_code: r.decision?.reason_code ?? null,
+      credit_awarded: r.creditAwarded ?? false,
+      detail: r.detail ?? null,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    if (err instanceof EventBusyError) return json(409, { error: message, event_id: event.id }); // Stripe retries
     console.error(`stripe-webhook ${event.id}: ${message}`);
     try {
-      await deps.finishEvent(event.id, { status: "error", detail: message });
-    } catch { /* logged above */ }
-    // 500 makes Stripe retry; the event row lets the retry run again.
-    return json(500, { error: "processing failed", event_id: event.id });
+      await deps.finishEvent(event.id, "error", message);
+    } catch { /* already logged */ }
+    const status = err instanceof PaymentDetailsMissingError ? 503 : 500;
+    return json(status, { error: "processing failed", event_id: event.id }); // Stripe retries
   }
 });

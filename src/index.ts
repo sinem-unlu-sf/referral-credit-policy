@@ -7,3 +7,5 @@ export { loadVerifications, DEFAULT_VERIFICATIONS_PATH } from "./verifications.j
 export { decide, decideAll, hasQualifyingPayment, REASON_CODES, DECISION_FOR_REASON } from "./decision.js";
 export type { ReasonCode, ReferralDecision, MatchedSignal, DecideOptions } from "./decision.js";
 export * from "./webhook.js";
+export * from "./credit.js";
+export * from "./stripeSignature.js";

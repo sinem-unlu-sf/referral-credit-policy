@@ -176,7 +176,7 @@ On 2026-12-09, against the export (40 referrals) and the Supabase project `usnhe
 
 | | Result |
 |---|---|
-| `npm test` | **84 / 84 pass** (66 at the time of these results, plus 18 webhook tests added later): single signals, overlapping signals, priority order, missing values, missing payment, verification states, all three outcomes, docs audit, migration ↔ code consistency |
+| `npm test` | 66 / 66 pass at the time of these results (111 now, after the webhook work below): single signals, overlapping signals, priority order, missing values, missing payment, verification states, all three outcomes, docs audit, migration ↔ code consistency |
 | Decisions | **APPROVE 31 · DENY 3 · HOLD 6** |
 | By reason | `NO_MATCH` 31; `CARD_FINGERPRINT_MATCH` 3 (REF-00004, REF-00020, REF-00024); `STRIPE_CUSTOMER_UNVERIFIED` 2 (REF-00008, REF-00028); `BILLING_EMAIL_IS_REFERRER` 2 (REF-00012, REF-00032); `DEVICE_MATCH` 2 (REF-00016, REF-00036) |
 | Stored | 40 rows, 40 distinct `referral_id`s. Every referral has exactly one decision, matching the computed one. |
@@ -185,70 +185,175 @@ On 2026-12-09, against the export (40 referrals) and the Supabase project `usnhe
 
 **Scope:** these counts cover the 40 referrals in this export only. They are not a sample of the full 1,600 referrals and should not be scaled up. Run `npm run store` with the full export to decide the rest.
 
-## Stripe webhook (live decisions)
+## Stripe webhook: first-invoice referral credits
 
-**URL:** `https://usnhevamifmqgokjxwnf.supabase.co/functions/v1/stripe-webhook`
+**URL:** `https://usnhevamifmqgokjxwnf.supabase.co/functions/v1/stripe-webhook`. This is a Supabase Edge Function, currently in sandbox mode.
 
-This is a Supabase Edge Function ([`supabase/functions/stripe-webhook`](supabase/functions/stripe-webhook/index.ts)). It decides credit when a referral's first invoice is paid. All of its logic is in [`src/webhook.ts`](src/webhook.ts), which is tested in Node and bundled into `supabase/functions/_shared/policy.js` by `npm run build:function`. A test fails if the bundle is out of date.
+When an invited workspace pays its **first** subscription invoice, the webhook decides whether the referrer earns credit, and pays it at most once.
 
-### What happens on each event
+The function has no rules of its own:
+- **Whether** a referral earns credit comes from `decide()` in [`src/decision.ts`](src/decision.ts).
+- **How much** it pays comes from one constant in [`src/credit.ts`](src/credit.ts):
 
-1. **Check the signature.** The function verifies the `Stripe-Signature` header against `STRIPE_WEBHOOK_SECRET`. Anything else gets a 400. The function is deployed with `--no-verify-jwt`, because Stripe can't send a Supabase token, so this signature check is the only authentication.
-2. **Skip repeats.** The event ID is claimed in `stripe_webhook_events`. If the same event arrives again, it returns `duplicate` and does nothing. An event that previously failed is processed again.
-3. **Check the event qualifies.** It must be an `invoice.paid` event for a **first** invoice (`billing_reason = subscription_create`), with `status = paid`, `amount_paid > 0` and `metadata.referral_id` set. Anything else is logged as `ignored`.
-4. **Load the referral** from `referrals`.
-   - Not found → `referral_not_found`.
-   - Metadata `referrer_user_id` or `invited_workspace_id` disagrees with the stored referral → `metadata_mismatch`, and no decision is made.
-5. **Overwrite the payment fields with Stripe's values:**
-   - invoice ID
-   - paid date
-   - amount
-   - seats
-   - invited Stripe customer
-   - billing email
-   - card fingerprint, read from the charge, and used only if the charge succeeded and wasn't refunded or disputed
-6. **Decide with `decide()`.** The invoice's `customer` comes from Stripe itself, so a Stripe customer match is **confirmed** here: `STRIPE_CUSTOMER_MATCH` (DENY), not `STRIPE_CUSTOMER_UNVERIFIED`.
-7. **Store the results.** The updated referral and the decision are upserted, and the event is marked `processed`.
+```ts
+export const REFERRAL_CREDIT = { currency: "usd", amountCents: { plus: 1000, business: 2000 } } as const;
+```
 
-On an error, the event is marked `error` and the function returns 500 so that Stripe retries.
+These are $10 for Plus and $20 for Business, the amounts every referral in the export was paid. Only `APPROVE` pays. An approved referral on a plan with no amount is held as `UNKNOWN_PLAN`.
 
-### Tables added by [`20261215000000_create_referrals_and_webhook_events.sql`](supabase/migrations/20261215000000_create_referrals_and_webhook_events.sql)
+### Architecture
 
-| Table | Key | Content |
+```
+Stripe ──POST──▶ Edge Function (supabase/functions/stripe-webhook/index.ts)
+                   │ 1. verifyStripeSignature          (src/stripeSignature.ts, HMAC-SHA256, 5-min tolerance)
+                   │ 2. claim_stripe_event()  SQL       one row per event ID; 'busy' while another delivery runs
+                   │ 3. handleStripeEvent()            (src/webhook.ts, pure, bundled into _shared/policy.js)
+                   │      ├ eligibility, livemode, metadata ↔ stored referral, charge checks
+                   │      ├ decide()                    (src/decision.ts)
+                   │      └ REFERRAL_CREDIT             (src/credit.ts)
+                   │ 4. record_first_invoice() SQL      ONE transaction, referral row locked:
+                   │      first payment + decision + credit (unique constraints) + event status
+                   ▼
+               Postgres: referrals · referral_first_payments · referral_credit_decisions
+                         referral_credits · stripe_webhook_events
+```
+
+### What stops a credit
+
+| Situation | Outcome | Credit |
 |---|---|---|
-| `referrals` | `referral_id` | The export's 28 columns (text, as exported) + `updated_at`. Loaded by `npm run store`. The webhook refreshes the payment fields. |
-| `stripe_webhook_events` | `event_id` | `type`, `livemode`, `invoice_id`, `referral_id`, `status` (`received` · `processed` · `ignored` · `referral_not_found` · `metadata_mismatch` · `error`), `decision`, `reason_code`, `detail`, timestamps |
+| Bad, missing or stale signature (over 5 minutes old) | HTTP 400 | — |
+| Same event ID again | `duplicate` | — |
+| Same event while another delivery is still processing it | HTTP 409; Stripe retries later | — |
+| Not `invoice.paid` | `ignored` | — |
+| `event.livemode` doesn't match `STRIPE_LIVEMODE`, e.g. a test event in production | `ignored` | — |
+| `billing_reason` isn't `subscription_create`, e.g. a renewal | `ignored` | — |
+| `status` isn't `paid`, `amount_paid` ≤ 0 or not whole cents, `amount_remaining` > 0, `total` ≠ `amount_paid`, no customer, no `paid_at`, no `referral_id` | `ignored` | — |
+| Referral not in `referrals` | `referral_not_found` | — |
+| Metadata `referrer_user_id` or `invited_workspace_id` missing or different from the stored referral, or `plan` different | `metadata_mismatch` | — |
+| No charge could be read from Stripe | HTTP 503; nothing written; Stripe retries | — |
+| Charge not `succeeded`, refunded (fully or partly), or disputed | `payment_not_settled` | — |
+| Charge amount ≠ invoice `amount_paid` | `payment_mismatch` | — |
+| Referral already credited (`credit_status = credited`, which covers all 40 export rows, or a row in `referral_credits`) | `already_credited` | — |
+| A different invoice was already recorded as this referral's first | `referral_already_paid` | — |
+| `decide()` returns DENY or HOLD | `decided` (decision stored) | — |
+| `decide()` returns APPROVE | `credited` | **one row in `referral_credits`** |
 
-Both tables have row-level security on and no grants to `anon` or `authenticated`.
+The stored referral is authoritative. The plan used for the credit is the stored one; the metadata is only cross-checked against it. A Stripe customer match is confirmed by the invoice's own `customer`, which comes from Stripe.
+
+**Two payload details from the brief that I adjusted:**
+- **`paid` field:** the invoice's `paid` flag is deprecated in newer Stripe API versions, so the function checks `status === "paid"` instead.
+- **Plan location:** `plan` is in `subscription_details.metadata`, not `lines.data[0].metadata`, which is empty in the sample.
+
+The card fingerprint is on the **charge**, not the invoice. If the event doesn't link a charge (`charge` / `payment_intent`), the function fetches the invoice with the API version pinned to `2024-06-20` and follows it to the charge.
+
+### Protection against duplicate credits
+
+Checking event IDs isn't enough on its own, so the database enforces it. `referral_credits` has **four unique keys**:
+- `referral_id`
+- `invited_user_id`
+- `stripe_event_id`
+- `stripe_invoice_id`
+
+`record_first_invoice()` locks the referral row (`select … for update`), then:
+- writes the first payment, the decision and the credit in one transaction
+- inserts the credit with `on conflict do nothing`
+
+Concurrent deliveries for the same referral therefore run one after another, and at most one credit can ever be inserted.
+
+### Database migrations
+
+| File | Adds |
+|---|---|
+| `20261209000000_create_referral_credit_decisions.sql` | `referral_credit_decisions` |
+| `20261215000000_create_referrals_and_webhook_events.sql` | `referrals` (the export's 28 columns), `stripe_webhook_events` |
+| `20261216000000_first_invoice_credits.sql` | Three things: `referral_first_payments` (money in **cents**, `timestamptz` in UTC, card **fingerprint only**); `referral_credits` (four unique keys); and the SQL functions `claim_stripe_event`, `finish_stripe_event` and `record_first_invoice`, which only the service role can call. It also adds new event statuses and the `UNKNOWN_PLAN` reason. |
+
+All tables have row-level security on, and `anon` and `authenticated` get no access. No full card numbers, last4 or CVCs are stored.
+
+### Environment variables
+
+See [`.env.example`](.env.example). Real values go in `.env.local`, which git ignores via `.env` and `.env.*`, with `!.env.example` allowed through.
+
+| Variable | Where it's used | Value |
+|---|---|---|
+| `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | `npm run store`, `npm run test:live` | Supabase → Project settings → API keys |
+| `SUPABASE_PUBLISHABLE_KEY` | `npm run test:live` (checks it is refused) | as above |
+| `STRIPE_SECRET_KEY` | Function secret | `sk_test_…` or a restricted `rk_test_…` with **read** on Invoices, Charges and PaymentIntents |
+| `STRIPE_WEBHOOK_SECRET` | Function secret | `whsec_…` from the Stripe endpoint |
+| `STRIPE_LIVEMODE` | Function secret | `true` **only** in production; otherwise only test events count |
+
+If an env file was ever tracked, stop tracking it without deleting it: `git rm --cached .env && git commit -m "Stop tracking .env"`. Then rotate every key it contained, because it is still in git history.
 
 ### Setup
 
-1. **Add the Stripe values to `.env.local`** (sandbox only):
-   ```
-   STRIPE_SECRET_KEY=rk_test_...      # restricted key: read Charges and PaymentIntents
-   STRIPE_WEBHOOK_SECRET=whsec_...    # from the webhook endpoint in Stripe
-   ```
-2. **Apply the migrations:** `npx supabase@latest db push`
-3. **Load the referrals:** `npm run store`
-4. **Deploy:** `npm run deploy:function`
-5. **Pass the Stripe values to the function** (keep the file out of git):
-   ```bash
-   grep -E '^STRIPE_' .env.local > /tmp/fn.env
-   npx supabase@latest secrets set --env-file /tmp/fn.env --remote=<project-ref>
-   rm /tmp/fn.env
-   ```
-6. **Point Stripe at the function.** In Stripe (test mode) → Developers → Webhooks, set the endpoint URL above and the event `invoice.paid`. The signing secret must be the one in `STRIPE_WEBHOOK_SECRET`.
+```bash
+npm install
+npx supabase@latest link --project-ref <ref> && npx supabase@latest db push   # migrations
+npm run store                                                                # load referrals + decisions
+npm run deploy:function                                                      # bundle + deploy
+grep -E '^STRIPE_' .env.local > /tmp/fn.env \
+  && npx supabase@latest secrets set --env-file /tmp/fn.env --remote=<ref> && rm /tmp/fn.env
+```
 
-### Smoke test on 2026-12-15 (live URL, test-mode sample event)
+**Stripe Dashboard (test mode):**
+1. Go to Developers → Webhooks → Add endpoint.
+2. Use the URL above and select only the event `invoice.paid`.
+3. Copy the signing secret into `STRIPE_WEBHOOK_SECRET` and set it again with the command above.
+4. Put `referral_id`, `referrer_user_id`, `invited_workspace_id` and `plan` in the **subscription metadata** when the subscription is created.
 
-| Request | Response |
+### Testing with the Stripe CLI
+
+```bash
+stripe login
+stripe listen --forward-to https://<ref>.supabase.co/functions/v1/stripe-webhook --events invoice.paid
+# prints a whsec_ for this session: set it as STRIPE_WEBHOOK_SECRET while testing
+stripe trigger invoice.paid --override subscription:metadata.referral_id=<a stored referral id>
+```
+
+`stripe trigger` creates test-mode objects in your sandbox only. Unless the metadata matches a stored referral, the result is `referral_not_found` or `metadata_mismatch`.
+
+### Test results (2026-12-16)
+
+**`npm test`: 111 / 111 pass.** The webhook tests cover every scenario from the brief:
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Valid first payment | `credited`, 1000¢ Plus / 2000¢ Business |
+| 2 | Duplicate event ID | `duplicate`, one credit |
+| 3 | Same referral, different event ID | `already_credited`; a second invoice gives `referral_already_paid` |
+| 4 | Renewal (`subscription_cycle`) | `ignored` |
+| 5 | Unpaid, amount still due, or $0 | `ignored` |
+| 6 | Missing, wrong-secret, tampered, replayed or malformed signature | rejected |
+| 7 | Test event in production, live event in the sandbox | `ignored` |
+| 8 | Missing referral metadata | `ignored` |
+| 9 | Nonexistent referral | `referral_not_found` |
+| 10–11 | Mismatched referrer or workspace (also missing ID, different plan) | `metadata_mismatch` |
+| 12–13 | Refunded (full or partial) or disputed | `payment_not_settled` |
+| 14 | Two simultaneous deliveries of the same event; two simultaneous events for one referral | exactly one credit |
+| 15 | No charge (throws, nothing written), charge amount wrong, malformed payload | no credit |
+
+Further tests check DENY, HOLD and `UNKNOWN_PLAN` (nothing paid), that already-credited export rows aren't paid again, and that the function bundle is up to date.
+
+**`npm run test:live`: all pass,** against the deployed function and the real database:
+
+| Check | Result |
 |---|---|
-| No `Stripe-Signature` header | 400 `missing Stripe-Signature header` |
-| Signed with the wrong secret | 400 `invalid signature` |
-| Correctly signed sample `invoice.paid` | 200 `referral_not_found`: the sample's referral isn't among the 40 loaded referrals, so no decision was written |
-| Same event again | 200 `duplicate` |
+| Unsigned request, wrong signature | 400, 400 |
+| Signed sample event for a referral that isn't stored | `referral_not_found`, then `duplicate` |
+| 5 simultaneous `record_first_invoice` calls for one temporary referral | **exactly 1 credited** (1000 usd), 4 `already_credited` |
+| Publishable key calling the award function or reading credits | 401 |
+| Cleanup | temporary rows deleted |
 
-**Limitation:** decisions are only possible for referrals in the `referrals` table, which currently holds the 40 from the export. Load the full referral data before relying on live events.
+The live check makes no Stripe calls and no payments.
+
+### Remaining limitations
+
+- **Referral data:** only the 40 referrals from the export are loaded, and all of them are already `credited`. The full referral table has to be loaded before live events can pay anything.
+- **Full path not tested live:** the end-to-end path with a real test-mode charge has not been run, because no Stripe CLI was available here. Run the CLI steps above to cover it.
+- **Refunds after the credit:** a refund or dispute *after* the credit was paid does not reverse it. A `charge.refunded` / `charge.dispute.created` handler would be needed for clawbacks.
+- **HOLD reviews:** there is no tool yet to resolve held referrals and then pay them.
+- **Stuck events:** an event stuck in `received`, for example after a crash, becomes retryable after 2 minutes.
 
 ## Evidence strength
 
@@ -273,7 +378,11 @@ src/
   classify.ts     Strength + verification → decision; the only place decisions are made
   decision.ts     decide()/decideAll(): reason codes, priority, stored result shape
   store.ts        Load referrals, evaluate them and upsert into Supabase, then verify
-  webhook.ts      Stripe invoice.paid → decision (bundled into the Edge Function)
+  webhook.ts      Stripe invoice.paid → decision + credit (pure; injected I/O)
+  credit.ts       REFERRAL_CREDIT: the credit amount per plan, in cents
+  stripeSignature.ts  Stripe signature check (Web Crypto)
+  edge.ts         Entry bundled into supabase/functions/_shared/policy.js
+scripts/    live-check.mjs: live endpoint and concurrency checks (npm run test:live)
   verifications.ts  Loads and validates data/verifications.json
   report.ts       Markdown report
   cli.ts          Command-line entry point

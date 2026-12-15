@@ -1,11 +1,17 @@
 /**
- * Stripe `invoice.paid` → credit decision. Pure logic with injected I/O, so the same code
- * runs in Node tests and in the Supabase Edge Function (supabase/functions/stripe-webhook).
+ * Stripe `invoice.paid` (first invoice) → referral credit decision and award.
+ *
+ * Pure logic with injected I/O: the same code runs in Node tests and in the Supabase Edge
+ * Function (supabase/functions/stripe-webhook), bundled by `npm run build:function`.
+ *
+ * Rules come from decide() (src/decision.ts); the amount from REFERRAL_CREDIT (src/credit.ts).
+ * The webhook never decides on its own, and never trusts metadata over the stored referral.
  */
-import { decide, type ReferralDecision } from "./decision.js";
+import { creditFor } from "./credit.js";
+import { decide, DECISION_FOR_REASON, EXPLANATION, type ReferralDecision } from "./decision.js";
 import type { ReferralRecord, VerificationContext } from "./types.js";
 
-// ---- The parts of Stripe objects we read (Stripe sends much more) --------------
+// ---- The parts of Stripe objects we read --------------------------------------------
 
 export interface StripeMetadata {
   referral_id?: string;
@@ -20,8 +26,9 @@ export interface StripeInvoice {
   customer_email: string | null;
   billing_reason: string | null;
   status: string | null;
-  paid?: boolean;
   amount_paid: number;
+  amount_remaining?: number;
+  total?: number;
   currency?: string;
   charge?: string | null;
   payment_intent?: string | null;
@@ -35,7 +42,8 @@ export interface StripeInvoice {
 export interface StripeCharge {
   id: string;
   status: string;
-  paid?: boolean;
+  amount?: number;
+  amount_refunded?: number;
   refunded?: boolean;
   disputed?: boolean;
   payment_method_details?: { card?: { fingerprint?: string | null } | null } | null;
@@ -48,81 +56,153 @@ export interface StripeEvent {
   data: { object: unknown };
 }
 
-// ---- Outcome --------------------------------------------------------------------
+// ---- What gets stored -------------------------------------------------------------------
+
+/** The first payment as read from Stripe: cents and UTC. Card fingerprint only, never card data. */
+export interface FirstPayment {
+  stripe_invoice_id: string;
+  first_invoice_paid_at: string;
+  first_payment_amount_cents: number;
+  currency: string;
+  seat_count: number | null;
+  plan: string;
+  invited_stripe_customer_id: string;
+  invited_billing_email: string;
+  invited_card_fingerprint: string;
+  payment_status: "succeeded";
+  livemode: boolean;
+}
+
+export interface FirstInvoiceCommit {
+  event_id: string;
+  referral_id: string;
+  referral: ReferralRecord;
+  payment: FirstPayment;
+  decision: ReferralDecision;
+  /** Set only for APPROVE with a configured amount. */
+  credit: { amount_cents: number; currency: string } | null;
+}
+
+/** Written atomically by the database (record_first_invoice). */
+export type CommitOutcome = "credited" | "decided" | "already_credited" | "referral_already_paid";
 
 export type WebhookStatus =
-  | "processed"
+  | CommitOutcome
   | "duplicate"
   | "ignored"
   | "referral_not_found"
-  | "metadata_mismatch";
+  | "metadata_mismatch"
+  | "payment_not_settled"
+  | "payment_mismatch";
 
 export interface WebhookResult {
   status: WebhookStatus;
   eventId: string;
   referralId?: string;
   decision?: ReferralDecision;
+  creditAwarded?: boolean;
   detail?: string;
 }
 
-/** I/O the handler needs. The Edge Function implements these with Supabase and Stripe. */
+/** Another delivery of this event is being processed: answer 5xx so Stripe retries later. */
+export class EventBusyError extends Error {}
+/** Payment details could not be read from Stripe: nothing is written, Stripe retries. */
+export class PaymentDetailsMissingError extends Error {}
+
 export interface WebhookDeps {
-  /** Record the event; "done" if it was already handled, so redeliveries are no-ops. */
-  claimEvent(e: { id: string; type: string; livemode: boolean; invoiceId?: string; referralId?: string }): Promise<"new" | "done">;
-  finishEvent(id: string, outcome: { status: Exclude<WebhookStatus, "duplicate">; decision?: ReferralDecision; detail?: string }): Promise<void>;
+  /** true in production (only live events count), false in the sandbox (only test events count). */
+  expectLivemode: boolean;
+  claimEvent(e: { id: string; type: string; livemode: boolean; invoiceId?: string; referralId?: string }): Promise<"new" | "done" | "busy">;
+  finishEvent(id: string, status: Exclude<WebhookStatus, CommitOutcome | "duplicate">, detail: string): Promise<void>;
   getReferral(referralId: string): Promise<ReferralRecord | null>;
-  /** The charge that paid the invoice (for the card fingerprint), or null if there is none. */
+  /** The charge that paid the invoice, fetched from Stripe if the payload doesn't link one. */
   getCharge(invoice: StripeInvoice): Promise<StripeCharge | null>;
-  saveReferral(r: ReferralRecord): Promise<void>;
-  saveDecision(d: ReferralDecision): Promise<void>;
+  /** One transaction: first payment + decision + credit, under a lock on the referral. */
+  recordFirstInvoice(c: FirstInvoiceCommit): Promise<{ outcome: CommitOutcome; credit_awarded: boolean }>;
   now?: () => Date;
 }
 
-// ---- Pure helpers ---------------------------------------------------------------
+// ---- Checks ---------------------------------------------------------------------------------
 
 export function referralMetadata(invoice: StripeInvoice): StripeMetadata {
   return invoice.subscription_details?.metadata ?? invoice.parent?.subscription_details?.metadata ?? {};
 }
 
 /** Why this event cannot be a referral's first paid invoice, or null if it can. */
-export function ineligibility(event: StripeEvent): string | null {
+export function ineligibility(event: StripeEvent, expectLivemode: boolean): string | null {
   if (event.type !== "invoice.paid") return `event type ${event.type} is not invoice.paid`;
-  const inv = event.data.object as StripeInvoice;
+  if (event.livemode !== expectLivemode)
+    return `livemode ${event.livemode} does not match this environment (expects ${expectLivemode})`;
+  const inv = event.data.object as StripeInvoice | null;
+  if (!inv || typeof inv !== "object" || !inv.id) return "event has no invoice";
   if (inv.billing_reason !== "subscription_create") return `billing_reason ${inv.billing_reason} is not a first invoice`;
+  // `paid` is deprecated in newer API versions; status is authoritative.
   if (inv.status !== "paid") return `invoice status ${inv.status} is not paid`;
-  if (!(inv.amount_paid > 0)) return "invoice amount_paid is 0: no paying customer";
+  if (!Number.isInteger(inv.amount_paid) || inv.amount_paid <= 0) return "invoice amount_paid is missing or 0: no paying customer";
+  if (inv.amount_remaining !== undefined && inv.amount_remaining !== 0) return `invoice has ${inv.amount_remaining} still due`;
+  if (inv.total !== undefined && inv.total !== inv.amount_paid) return `invoice total ${inv.total} ≠ amount_paid ${inv.amount_paid}`;
+  if (!inv.customer) return "invoice has no customer";
+  if (!inv.status_transitions?.paid_at) return "invoice has no paid_at";
   if (!referralMetadata(inv).referral_id) return "invoice has no referral_id metadata";
   return null;
 }
 
-/** Metadata fields that disagree with the stored referral. */
+/** Metadata that disagrees with the stored referral. The stored referral is authoritative. */
 export function metadataMismatches(meta: StripeMetadata, r: ReferralRecord): string[] {
   const out: string[] = [];
-  if (meta.referrer_user_id && meta.referrer_user_id !== r.referrer_user_id)
-    out.push(`referrer_user_id ${meta.referrer_user_id} ≠ ${r.referrer_user_id}`);
-  if (meta.invited_workspace_id && meta.invited_workspace_id !== r.invited_workspace_id)
-    out.push(`invited_workspace_id ${meta.invited_workspace_id} ≠ ${r.invited_workspace_id}`);
+  if (!meta.referrer_user_id || meta.referrer_user_id !== r.referrer_user_id)
+    out.push(`referrer_user_id ${meta.referrer_user_id ?? "(missing)"} ≠ ${r.referrer_user_id}`);
+  if (!meta.invited_workspace_id || meta.invited_workspace_id !== r.invited_workspace_id)
+    out.push(`invited_workspace_id ${meta.invited_workspace_id ?? "(missing)"} ≠ ${r.invited_workspace_id}`);
+  if (meta.plan && r.plan && meta.plan.toLowerCase() !== r.plan.toLowerCase())
+    out.push(`plan ${meta.plan} ≠ ${r.plan}`);
   return out;
 }
 
-/** Overwrite the payment fields of a stored referral with what Stripe says. */
-export function applyStripePayment(r: ReferralRecord, inv: StripeInvoice, charge: StripeCharge | null): ReferralRecord {
-  const paidAt = inv.status_transitions?.paid_at;
-  const seats = (inv.lines?.data ?? [])
-    .filter((l) => !l.type || l.type === "subscription")
-    .reduce((n, l) => n + (l.quantity ?? 0), 0);
-  const chargeOk = charge && charge.status === "succeeded" && !charge.refunded && !charge.disputed;
+/** Why the charge doesn't prove a settled payment of this invoice, or null if it does. */
+export function paymentProblem(inv: StripeInvoice, charge: StripeCharge): { status: "payment_not_settled" | "payment_mismatch"; detail: string } | null {
+  if (charge.status !== "succeeded") return { status: "payment_not_settled", detail: `charge status ${charge.status}` };
+  if (charge.refunded || (charge.amount_refunded ?? 0) > 0)
+    return { status: "payment_not_settled", detail: `charge refunded (${charge.amount_refunded ?? "full"})` };
+  if (charge.disputed) return { status: "payment_not_settled", detail: "charge disputed" };
+  if (charge.amount !== undefined && charge.amount !== inv.amount_paid)
+    return { status: "payment_mismatch", detail: `charge amount ${charge.amount} ≠ invoice amount_paid ${inv.amount_paid}` };
+  return null;
+}
+
+function seatCount(inv: StripeInvoice): number | null {
+  const n = (inv.lines?.data ?? []).filter((l) => !l.type || l.type === "subscription").reduce((s, l) => s + (l.quantity ?? 0), 0);
+  return n > 0 ? n : null;
+}
+
+export function firstPayment(inv: StripeInvoice, charge: StripeCharge, livemode: boolean, plan: string): FirstPayment {
+  return {
+    stripe_invoice_id: inv.id,
+    first_invoice_paid_at: new Date(inv.status_transitions!.paid_at! * 1000).toISOString(),
+    first_payment_amount_cents: inv.amount_paid,
+    currency: (inv.currency ?? "").toLowerCase(),
+    seat_count: seatCount(inv),
+    plan,
+    invited_stripe_customer_id: inv.customer ?? "",
+    invited_billing_email: inv.customer_email ?? "",
+    invited_card_fingerprint: charge.payment_method_details?.card?.fingerprint ?? "",
+    payment_status: "succeeded",
+    livemode,
+  };
+}
+
+/** The stored referral with its payment fields replaced by Stripe's (export format, for decide()). */
+export function applyStripePayment(r: ReferralRecord, p: FirstPayment): ReferralRecord {
   return {
     ...r,
-    stripe_invoice_id: inv.id,
-    first_invoice_paid_at: paidAt ? new Date(paidAt * 1000).toISOString().slice(0, 10) : "",
-    first_payment_amount: (inv.amount_paid / 100).toFixed(2),
-    invited_stripe_customer_id: inv.customer ?? "",
-    invited_billing_email: inv.customer_email ?? r.invited_billing_email,
-    // Only a settled charge counts as card evidence; otherwise leave it empty (never a match).
-    invited_card_fingerprint: chargeOk ? charge.payment_method_details?.card?.fingerprint ?? "" : "",
-    seat_count: seats > 0 ? String(seats) : r.seat_count,
-    plan: referralMetadata(inv).plan || r.plan,
+    stripe_invoice_id: p.stripe_invoice_id,
+    first_invoice_paid_at: p.first_invoice_paid_at.slice(0, 10),
+    first_payment_amount: (p.first_payment_amount_cents / 100).toFixed(2),
+    invited_stripe_customer_id: p.invited_stripe_customer_id,
+    invited_billing_email: p.invited_billing_email || r.invited_billing_email,
+    invited_card_fingerprint: p.invited_card_fingerprint,
+    seat_count: p.seat_count ? String(p.seat_count) : r.seat_count,
+    plan: p.plan,
   };
 }
 
@@ -131,50 +211,64 @@ export function verificationFromInvoice(inv: StripeInvoice): VerificationContext
   return { invoiceCustomers: inv.customer ? { [inv.id]: inv.customer } : {} };
 }
 
-// ---- Handler --------------------------------------------------------------------
+/** APPROVE without a configured amount is held as UNKNOWN_PLAN; nothing is paid. */
+function withCredit(d: ReferralDecision, plan: string): { decision: ReferralDecision; credit: FirstInvoiceCommit["credit"] } {
+  if (d.decision !== "APPROVE") return { decision: d, credit: null };
+  const credit = creditFor(plan);
+  if (credit) return { decision: d, credit };
+  return {
+    decision: { ...d, decision: DECISION_FOR_REASON.UNKNOWN_PLAN, reason_code: "UNKNOWN_PLAN", explanation: `${EXPLANATION.UNKNOWN_PLAN} Plan: ${plan || "(empty)"}.` },
+    credit: null,
+  };
+}
 
-/** Handle one verified Stripe event. Throws on I/O failure so the caller answers 500 and Stripe retries. */
+// ---- Handler -----------------------------------------------------------------------------------
+
+/**
+ * Handle one signature-verified Stripe event.
+ * Throws EventBusyError / PaymentDetailsMissingError / I/O errors: the caller answers 5xx and Stripe retries.
+ */
 export async function handleStripeEvent(event: StripeEvent, deps: WebhookDeps): Promise<WebhookResult> {
-  const inv = event.data.object as StripeInvoice;
-  const isInvoice = event.type.startsWith("invoice.");
+  const inv = (event.data?.object ?? {}) as StripeInvoice;
+  const isInvoice = typeof event.type === "string" && event.type.startsWith("invoice.");
   const referralId = isInvoice ? referralMetadata(inv).referral_id : undefined;
+  const base = { eventId: event.id, ...(referralId ? { referralId } : {}) };
 
   const claim = await deps.claimEvent({
-    id: event.id,
-    type: event.type,
-    livemode: event.livemode,
-    ...(isInvoice ? { invoiceId: inv.id } : {}),
+    id: event.id, type: event.type, livemode: event.livemode,
+    ...(isInvoice && inv.id ? { invoiceId: inv.id } : {}),
     ...(referralId ? { referralId } : {}),
   });
-  if (claim === "done") return { status: "duplicate", eventId: event.id, ...(referralId ? { referralId } : {}) };
+  if (claim === "done") return { status: "duplicate", ...base };
+  if (claim === "busy") throw new EventBusyError(`event ${event.id} is being processed by another delivery`);
 
-  const why = ineligibility(event);
-  if (why) {
-    await deps.finishEvent(event.id, { status: "ignored", detail: why });
-    return { status: "ignored", eventId: event.id, detail: why };
-  }
+  const stop = async (status: Exclude<WebhookStatus, CommitOutcome | "duplicate">, detail: string): Promise<WebhookResult> => {
+    await deps.finishEvent(event.id, status, detail);
+    return { status, ...base, detail };
+  };
 
-  const meta = referralMetadata(inv);
-  const stored = await deps.getReferral(meta.referral_id!);
-  if (!stored) {
-    const detail = `referral ${meta.referral_id} is not in public.referrals`;
-    await deps.finishEvent(event.id, { status: "referral_not_found", detail });
-    return { status: "referral_not_found", eventId: event.id, referralId: meta.referral_id!, detail };
-  }
+  const why = ineligibility(event, deps.expectLivemode);
+  if (why) return stop("ignored", why);
 
-  const mismatches = metadataMismatches(meta, stored);
-  if (mismatches.length) {
-    const detail = `metadata disagrees with stored referral: ${mismatches.join("; ")}`;
-    await deps.finishEvent(event.id, { status: "metadata_mismatch", detail });
-    return { status: "metadata_mismatch", eventId: event.id, referralId: stored.referral_id, detail };
-  }
+  const stored = await deps.getReferral(referralId!);
+  if (!stored) return stop("referral_not_found", `referral ${referralId} is not in public.referrals`);
+
+  const mismatches = metadataMismatches(referralMetadata(inv), stored);
+  if (mismatches.length) return stop("metadata_mismatch", `metadata disagrees with stored referral: ${mismatches.join("; ")}`);
 
   const charge = await deps.getCharge(inv);
-  const record = applyStripePayment(stored, inv, charge);
-  const decision = decide(record, { verification: verificationFromInvoice(inv), now: deps.now?.() ?? new Date() });
+  if (!charge) throw new PaymentDetailsMissingError(`no charge found for invoice ${inv.id}`);
+  const problem = paymentProblem(inv, charge);
+  if (problem) return stop(problem.status, problem.detail);
 
-  await deps.saveReferral(record);
-  await deps.saveDecision(decision);
-  await deps.finishEvent(event.id, { status: "processed", decision });
-  return { status: "processed", eventId: event.id, referralId: record.referral_id, decision };
+  const plan = stored.plan; // stored referral is authoritative; metadata was cross-checked above
+  const payment = firstPayment(inv, charge, event.livemode, plan);
+  const record = applyStripePayment(stored, payment);
+  const decided = decide(record, { verification: verificationFromInvoice(inv), now: deps.now?.() ?? new Date() });
+  const { decision, credit } = withCredit(decided, plan);
+
+  const { outcome, credit_awarded } = await deps.recordFirstInvoice({
+    event_id: event.id, referral_id: stored.referral_id, referral: record, payment, decision, credit,
+  });
+  return { status: outcome, ...base, decision, creditAwarded: credit_awarded };
 }

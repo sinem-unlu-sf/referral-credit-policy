@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { decide, decideAll, DECISION_FOR_REASON, REASON_CODES } from "../src/decision.js";
 import { byId, records } from "./fixtures.js";
 
@@ -65,7 +65,7 @@ test("Stripe customer refuted by Stripe → ignored, data issue noted, APPROVE",
 test("priority order is exactly as specified", () => {
   assert.deepEqual([...REASON_CODES], [
     "CARD_FINGERPRINT_MATCH", "STRIPE_CUSTOMER_MATCH", "STRIPE_CUSTOMER_UNVERIFIED",
-    "BILLING_EMAIL_IS_REFERRER", "DEVICE_MATCH", "NO_QUALIFYING_PAYMENT", "NO_MATCH",
+    "BILLING_EMAIL_IS_REFERRER", "DEVICE_MATCH", "NO_QUALIFYING_PAYMENT", "UNKNOWN_PLAN", "NO_MATCH",
   ]);
 });
 
@@ -181,7 +181,8 @@ test("decideAll rejects duplicate or missing referral IDs", () => {
 // ---- Migration matches the code ------------------------------------------------
 
 test("migration allows exactly the reason codes and decisions the code produces", () => {
-  const sql = readFileSync("supabase/migrations/20261209000000_create_referral_credit_decisions.sql", "utf8");
+  const dir = "supabase/migrations";
+  const sql = readdirSync(dir).sort().map((f) => readFileSync(`${dir}/${f}`, "utf8")).join("\n");
   for (const code of REASON_CODES) assert.ok(sql.includes(`'${code}'`), code);
   for (const d of ["APPROVE", "DENY", "HOLD"]) assert.ok(sql.includes(`'${d}'`), d);
   assert.match(sql, /referral_id\s+text primary key/);
