@@ -4,8 +4,8 @@ import { decideAll, type ReferralDecision } from "./decision.js";
 import { DEFAULT_VERIFICATIONS_PATH, loadVerifications } from "./verifications.js";
 
 /**
- * Evaluate every referral in a CSV export and upsert one row per referral_id into
- * public.referral_credit_decisions. Re-running replaces each row instead of duplicating it.
+ * Load every referral in a CSV export into public.referrals, evaluate it, and upsert one
+ * row per referral_id into public.referral_credit_decisions. Re-running replaces each row instead of duplicating it.
  *
  * Needs SUPABASE_URL and SUPABASE_SECRET_KEY in the environment (e.g. `node --env-file=.env.local`).
  */
@@ -30,6 +30,13 @@ async function main() {
   const db = createClient(env("SUPABASE_URL"), env("SUPABASE_SECRET_KEY"), {
     auth: { persistSession: false, autoRefreshToken: false },
   });
+
+  // The referral records the webhook compares against. Upsert keeps re-runs duplicate-free.
+  for (let i = 0; i < records.length; i += BATCH) {
+    const chunk = records.slice(i, i + BATCH).map((r) => ({ ...r, updated_at: new Date().toISOString() }));
+    const { error } = await db.from("referrals").upsert(chunk, { onConflict: "referral_id" });
+    if (error) throw new Error(`Referral upsert failed at rows ${i}-${i + chunk.length - 1}: ${error.message}`);
+  }
 
   for (let i = 0; i < decisions.length; i += BATCH) {
     const chunk: ReferralDecision[] = decisions.slice(i, i + BATCH);
@@ -65,6 +72,9 @@ async function main() {
   console.log(`APPROVE ${tally("APPROVE")} · DENY ${tally("DENY")} · HOLD ${tally("HOLD")}`);
   console.log(`Verified ${stored.size}/${decisions.length} stored, one row each, matching decisions`);
   console.log(`Rows in ${TABLE}: ${count}`);
+  const { count: refCount, error: refErr } = await db.from("referrals").select("*", { count: "exact", head: true });
+  if (refErr) throw new Error(`Referral count failed: ${refErr.message}`);
+  console.log(`Rows in referrals: ${refCount}`);
 }
 
 main().catch((e: unknown) => {

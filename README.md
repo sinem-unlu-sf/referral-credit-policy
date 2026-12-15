@@ -176,7 +176,7 @@ On 2026-12-09, against the export (40 referrals) and the Supabase project `usnhe
 
 | | Result |
 |---|---|
-| `npm test` | **66 / 66 pass**: single signals, overlapping signals, priority order, missing values, missing payment, verification states, all three outcomes, docs audit, migration ↔ code consistency |
+| `npm test` | **84 / 84 pass** (66 at the time of these results, plus 18 webhook tests added later): single signals, overlapping signals, priority order, missing values, missing payment, verification states, all three outcomes, docs audit, migration ↔ code consistency |
 | Decisions | **APPROVE 31 · DENY 3 · HOLD 6** |
 | By reason | `NO_MATCH` 31; `CARD_FINGERPRINT_MATCH` 3 (REF-00004, REF-00020, REF-00024); `STRIPE_CUSTOMER_UNVERIFIED` 2 (REF-00008, REF-00028); `BILLING_EMAIL_IS_REFERRER` 2 (REF-00012, REF-00032); `DEVICE_MATCH` 2 (REF-00016, REF-00036) |
 | Stored | 40 rows, 40 distinct `referral_id`s. Every referral has exactly one decision, matching the computed one. |
@@ -184,6 +184,71 @@ On 2026-12-09, against the export (40 referrals) and the Supabase project `usnhe
 | Publishable key | `permission denied for table referral_credit_decisions` |
 
 **Scope:** these counts cover the 40 referrals in this export only. They are not a sample of the full 1,600 referrals and should not be scaled up. Run `npm run store` with the full export to decide the rest.
+
+## Stripe webhook (live decisions)
+
+**URL:** `https://usnhevamifmqgokjxwnf.supabase.co/functions/v1/stripe-webhook`
+
+This is a Supabase Edge Function ([`supabase/functions/stripe-webhook`](supabase/functions/stripe-webhook/index.ts)). It decides credit when a referral's first invoice is paid. All of its logic is in [`src/webhook.ts`](src/webhook.ts), which is tested in Node and bundled into `supabase/functions/_shared/policy.js` by `npm run build:function`. A test fails if the bundle is out of date.
+
+### What happens on each event
+
+1. **Check the signature.** The function verifies the `Stripe-Signature` header against `STRIPE_WEBHOOK_SECRET`. Anything else gets a 400. The function is deployed with `--no-verify-jwt`, because Stripe can't send a Supabase token, so this signature check is the only authentication.
+2. **Skip repeats.** The event ID is claimed in `stripe_webhook_events`. If the same event arrives again, it returns `duplicate` and does nothing. An event that previously failed is processed again.
+3. **Check the event qualifies.** It must be an `invoice.paid` event for a **first** invoice (`billing_reason = subscription_create`), with `status = paid`, `amount_paid > 0` and `metadata.referral_id` set. Anything else is logged as `ignored`.
+4. **Load the referral** from `referrals`.
+   - Not found → `referral_not_found`.
+   - Metadata `referrer_user_id` or `invited_workspace_id` disagrees with the stored referral → `metadata_mismatch`, and no decision is made.
+5. **Overwrite the payment fields with Stripe's values:**
+   - invoice ID
+   - paid date
+   - amount
+   - seats
+   - invited Stripe customer
+   - billing email
+   - card fingerprint, read from the charge, and used only if the charge succeeded and wasn't refunded or disputed
+6. **Decide with `decide()`.** The invoice's `customer` comes from Stripe itself, so a Stripe customer match is **confirmed** here: `STRIPE_CUSTOMER_MATCH` (DENY), not `STRIPE_CUSTOMER_UNVERIFIED`.
+7. **Store the results.** The updated referral and the decision are upserted, and the event is marked `processed`.
+
+On an error, the event is marked `error` and the function returns 500 so that Stripe retries.
+
+### Tables added by [`20261215000000_create_referrals_and_webhook_events.sql`](supabase/migrations/20261215000000_create_referrals_and_webhook_events.sql)
+
+| Table | Key | Content |
+|---|---|---|
+| `referrals` | `referral_id` | The export's 28 columns (text, as exported) + `updated_at`. Loaded by `npm run store`. The webhook refreshes the payment fields. |
+| `stripe_webhook_events` | `event_id` | `type`, `livemode`, `invoice_id`, `referral_id`, `status` (`received` · `processed` · `ignored` · `referral_not_found` · `metadata_mismatch` · `error`), `decision`, `reason_code`, `detail`, timestamps |
+
+Both tables have row-level security on and no grants to `anon` or `authenticated`.
+
+### Setup
+
+1. **Add the Stripe values to `.env.local`** (sandbox only):
+   ```
+   STRIPE_SECRET_KEY=rk_test_...      # restricted key: read Charges and PaymentIntents
+   STRIPE_WEBHOOK_SECRET=whsec_...    # from the webhook endpoint in Stripe
+   ```
+2. **Apply the migrations:** `npx supabase@latest db push`
+3. **Load the referrals:** `npm run store`
+4. **Deploy:** `npm run deploy:function`
+5. **Pass the Stripe values to the function** (keep the file out of git):
+   ```bash
+   grep -E '^STRIPE_' .env.local > /tmp/fn.env
+   npx supabase@latest secrets set --env-file /tmp/fn.env --remote=<project-ref>
+   rm /tmp/fn.env
+   ```
+6. **Point Stripe at the function.** In Stripe (test mode) → Developers → Webhooks, set the endpoint URL above and the event `invoice.paid`. The signing secret must be the one in `STRIPE_WEBHOOK_SECRET`.
+
+### Smoke test on 2026-12-15 (live URL, test-mode sample event)
+
+| Request | Response |
+|---|---|
+| No `Stripe-Signature` header | 400 `missing Stripe-Signature header` |
+| Signed with the wrong secret | 400 `invalid signature` |
+| Correctly signed sample `invoice.paid` | 200 `referral_not_found`: the sample's referral isn't among the 40 loaded referrals, so no decision was written |
+| Same event again | 200 `duplicate` |
+
+**Limitation:** decisions are only possible for referrals in the `referrals` table, which currently holds the 40 from the export. Load the full referral data before relying on live events.
 
 ## Evidence strength
 
@@ -207,11 +272,12 @@ src/
   signals/        One file per signal; index.ts is the registry
   classify.ts     Strength + verification → decision; the only place decisions are made
   decision.ts     decide()/decideAll(): reason codes, priority, stored result shape
-  store.ts        Evaluate an export and upsert into Supabase, then verify
+  store.ts        Load referrals, evaluate them and upsert into Supabase, then verify
+  webhook.ts      Stripe invoice.paid → decision (bundled into the Edge Function)
   verifications.ts  Loads and validates data/verifications.json
   report.ts       Markdown report
   cli.ts          Command-line entry point
-supabase/   Supabase CLI config and the decisions table migration
+supabase/   CLI config, migrations, and the stripe-webhook Edge Function
 test/       Dataset expectations, single-signal checks, decisions, docs audit
 ```
 

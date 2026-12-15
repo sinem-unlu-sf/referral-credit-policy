@@ -1,0 +1,42 @@
+{
+  "_note": "Trimmed from a Stripe test-mode invoice.paid sample: IDs and amounts kept, address, name and phone removed, email replaced.",
+  "event": {
+    "id": "evt_1QjX8bLkN4p2Rt7sVw9YcD3e",
+    "object": "event",
+    "type": "invoice.paid",
+    "livemode": false,
+    "data": {
+      "object": {
+        "id": "in_1QjX7mLkN4p2Rt7sQa3ZbE6f",
+        "object": "invoice",
+        "amount_paid": 3600,
+        "currency": "usd",
+        "billing_reason": "subscription_create",
+        "status": "paid",
+        "paid": true,
+        "charge": "ch_3QjX7nLkN4p2Rt7s0Yb4Hk2M",
+        "payment_intent": "pi_3QjX7nLkN4p2Rt7s0Yb4Hk2M",
+        "customer": "cus_R8mTq2VxKp5LzN",
+        "customer_email": "billing@example.com",
+        "status_transitions": { "paid_at": 1794678117 },
+        "lines": { "data": [{ "type": "subscription", "quantity": 3 }] },
+        "subscription_details": {
+          "metadata": {
+            "referral_id": "REF-01287",
+            "referrer_user_id": "U-148302",
+            "invited_workspace_id": "WS-261947",
+            "plan": "plus"
+          }
+        }
+      }
+    }
+  },
+  "charge": {
+    "id": "ch_3QjX7nLkN4p2Rt7s0Yb4Hk2M",
+    "status": "succeeded",
+    "paid": true,
+    "refunded": false,
+    "disputed": false,
+    "payment_method_details": { "card": { "fingerprint": "Hq7vN2xLp4TbW9sK" } }
+  }
+}
